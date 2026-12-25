@@ -1580,6 +1580,145 @@ def test_compressed_input_invalid():
             compressed.read()
 
 
+class _BrotliBitWriter:
+    # Brotli packs its bit fields LSB first
+
+    def __init__(self):
+        self.out = bytearray()
+        self.pending_bits = 0
+        self._acc = 0
+
+    def write(self, value, nbits):
+        self._acc |= value << self.pending_bits
+        self.pending_bits += nbits
+        while self.pending_bits >= 8:
+            self.out.append(self._acc & 0xFF)
+            self._acc >>= 8
+            self.pending_bits -= 8
+
+    def write_single_symbol_code(self, symbol, alphabet_bits):
+        # Simple prefix code (HSKIP = 1) with NSYM = 1: the symbol is
+        # then coded with 0 bits
+        self.write(1, 2)
+        self.write(0, 2)
+        self.write(symbol, alphabet_bits)
+
+    def getvalue(self):
+        if self.pending_bits:
+            return bytes(self.out) + bytes([self._acc])
+        return bytes(self.out)
+
+
+def _brotli_literal_block_switch_stream(tail):
+    # The second command of the last meta-block inserts more literals than
+    # the block length of the only literal block type (2**24), so the
+    # decoder reaches a literal block switch with NBLTYPESL = 1.
+    w = _BrotliBitWriter()
+    w.write(1, 1)
+    w.write(7, 3)               # WBITS = 24
+    # Meta-block 1: 16 uncompressed bytes, so that the ring buffer is
+    # flushed in the middle of the first command of meta-block 2
+    w.write(0, 1)               # ISLAST = 0
+    w.write(0, 2)               # MNIBBLES = 4
+    w.write(15, 16)             # MLEN - 1
+    w.write(1, 1)               # ISUNCOMPRESSED
+    assert w.pending_bits == 0
+    w.out += b"x" * 16
+    # Meta-block 2: MLEN = 2**24
+    w.write(1, 1)               # ISLAST
+    w.write(0, 1)               # ISLASTEMPTY
+    w.write(2, 2)               # MNIBBLES = 6
+    w.write((1 << 24) - 1, 24)  # MLEN - 1
+    w.write(0, 3)               # NBLTYPESL = NBLTYPESI = NBLTYPESD = 1
+    w.write(0, 6)               # NPOSTFIX = 0, NDIRECT = 0
+    w.write(0, 2)               # context mode of literal block type 0
+    w.write(0, 2)               # NTREESL = NTREESD = 1
+    w.write_single_symbol_code(ord("A"), 8)
+    # insert length code 23 (24 extra bits), copy length 2
+    w.write_single_symbol_code(504, 10)
+    # distance code 0 (last distance)
+    w.write_single_symbol_code(0, 6)
+    w.write((1 << 24) - 8 - 22594, 24)  # command 1: 2**24 - 8 literals
+    w.write(0, 24)                      # command 2: 22594 literals
+    return w.getvalue() + b"\xa5" * tail
+
+
+def _brotli_zero_length_commands_stream(num_command_block_types, tail):
+    # 2**24 commands that each copy a 4-byte static dictionary word through
+    # transform 34 ("OmitFirst4"): no output is produced, so the meta-block
+    # never ends, while every command decrements the command and the
+    # distance block lengths. With NBLTYPESI = 1 the decoder then reaches a
+    # command block switch; with NBLTYPESI = 2 (and a first command block
+    # longer than 2**24) it reaches a distance block switch with
+    # NBLTYPESD = 1.
+    w = _BrotliBitWriter()
+    w.write(0, 1)               # WBITS = 16
+    w.write(1, 1)               # ISLAST
+    w.write(0, 1)               # ISLASTEMPTY
+    w.write(0, 2)               # MNIBBLES = 4
+    w.write(15, 16)             # MLEN - 1
+    w.write(0, 1)               # NBLTYPESL = 1
+    if num_command_block_types == 1:
+        w.write(0, 1)           # NBLTYPESI = 1
+    else:
+        w.write(1, 1)
+        w.write(0, 3)           # NBLTYPESI = 2
+        w.write_single_symbol_code(0, 2)   # block type code
+        w.write_single_symbol_code(25, 5)  # block count code 25
+        w.write((1 << 24) - 1, 24)         # first block count 16793840
+    w.write(0, 1)               # NBLTYPESD = 1
+    w.write(3, 6)               # NPOSTFIX = 3, NDIRECT = 0
+    w.write(0, 2)               # context mode of literal block type 0
+    w.write(0, 2)               # NTREESL = NTREESD = 1
+    w.write_single_symbol_code(ord("A"), 8)
+    for _ in range(num_command_block_types):
+        # insert length 0, copy length 4, explicit distance
+        w.write_single_symbol_code(130, 10)
+    # distance code 176 has 11 extra bits; 260 gives the distance 34817,
+    # i.e. dictionary word 0 of length 4 with transform 34
+    w.write_single_symbol_code(176, 9)
+    start = len(w.out)
+    for _ in range(16):
+        w.write(260, 11)
+    # 8 commands take 88 bits, so the stream repeats every 11 bytes
+    period = bytes(w.out[start + 11:start + 22])
+    num_commands = 1 << 24
+    return (bytes(w.out[:start + 11]) + period * (num_commands // 8 - 1) +
+            (period * 8)[:tail])
+
+
+@pytest.mark.brotli
+@pytest.mark.parametrize("tail", [
+    # fewer than 28 bytes are left: the decoder takes its "safe" path, which
+    # used to report the failed block switch as "needs more input" and copy
+    # the remaining input into its 8-byte internal buffer (out-of-bounds
+    # write)
+    pytest.param(20, id="safe-decoder"),
+    # the "fast" path used to ignore the failed block switch
+    # (infinite loop for literal and command blocks)
+    pytest.param(64, id="fast-decoder"),
+])
+@pytest.mark.parametrize("block_category", ["literal", "command", "distance"])
+def test_brotli_block_switch_with_single_block_type(block_category, tail):
+    # CVE-2026-111497: a block switch for a category that has a single block
+    # type must be rejected as a format error
+    if block_category == "literal":
+        data = _brotli_literal_block_switch_stream(tail)
+    elif block_category == "command":
+        data = _brotli_zero_length_commands_stream(1, tail)
+    else:
+        data = _brotli_zero_length_commands_stream(2, tail)
+
+    with pytest.raises(IOError, match="Corrupt brotli compressed data"):
+        pa.decompress(data, decompressed_size=(1 << 24) + 64,
+                      codec="brotli")
+
+    with pa.CompressedInputStream(pa.BufferReader(data),
+                                  "brotli") as compressed:
+        with pytest.raises(IOError, match="BLOCK_SWITCH"):
+            compressed.read()
+
+
 def make_compressed_output(data, fn, compression):
     raw = pa.BufferOutputStream()
     with pa.CompressedOutputStream(raw, compression) as compressed:
